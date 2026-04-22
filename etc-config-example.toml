@@ -1,0 +1,84 @@
+# /etc/tiny-dfr/config.toml - macOS-style Touch Bar
+MediaLayerDefault = true
+ShowButtonOutlines = true
+EnablePixelShift = true
+FontTemplate = "SF Pro Display:light"
+AdaptiveBrightness = true
+ActiveBrightness = 128
+
+PrimaryLayerKeys = [
+    { Text = "F1",  Action = "F1"  },
+    { Text = "F2",  Action = "F2"  },
+    { Text = "F3",  Action = "F3"  },
+    { Text = "F4",  Action = "F4"  },
+    { Text = "F5",  Action = "F5"  },
+    { Text = "F6",  Action = "F6"  },
+    { Text = "F7",  Action = "F7"  },
+    { Text = "F8",  Action = "F8"  },
+    { Text = "F9",  Action = "F9"  },
+    { Text = "F10", Action = "F10" },
+    { Text = "F11", Action = "F11" },
+    { Text = "F12", Action = "F12" },
+]
+
+MediaLayerKeys = [
+    { Icon = "brightness_low",  Action = "BrightnessDown" },
+    { Icon = "brightness_high", Action = "BrightnessUp"   },
+    { Icon = "mic_off",         Action = "MicMute"        },
+    { Icon = "search",          Action = "Search"         },
+    { Icon = "backlight_low",   Action = "IllumDown"      },
+    { Icon = "backlight_high",  Action = "IllumUp"        },
+    { Icon = "fast_rewind",     Action = "PreviousSong"   },
+    { Icon = "play_pause",      Action = "PlayPause"      },
+    { Icon = "fast_forward",    Action = "NextSong"       },
+    { Icon = "volume_off",      Action = "Mute"           },
+    { Icon = "volume_down",     Action = "VolumeDown"     },
+    { Icon = "volume_up",       Action = "VolumeUp"       },
+]
+
+[ControlStrip]
+Keys = [
+    { Icon = "volume_down",     Action = "VolumeDown"     },
+    { Icon = "volume_up",       Action = "VolumeUp"       },
+    { Icon = "brightness_low",  Action = "BrightnessDown" },
+    { Icon = "brightness_high", Action = "BrightnessUp"   },
+]
+ExpandedKeys = [
+    { Slider = "brightness", Icon = "brightness_high", Action = "BrightnessDown", Stretch = 3 },
+    { Slider = "volume",     Icon = "volume_up",       Action = "VolumeDown",     Stretch = 3 },
+    { Icon = "mic_off",         Action = "MicMute"        },
+    { Icon = "search",          Action = "Search"         },
+    { Icon = "fast_rewind",     Action = "PreviousSong"   },
+    { Icon = "play_pause",      Action = "PlayPause"      },
+    { Icon = "fast_forward",    Action = "NextSong"       },
+]
+
+[Apps.firefox]
+Keys = [
+    { Text = "Back",    Action = ["LeftAlt", "Left"]           },
+    { Text = "Fwd",     Action = ["LeftAlt", "Right"]          },
+    { Text = "Reload",  Action = ["LeftCtrl", "R"]             },
+    { Text = "New Tab", Action = ["LeftCtrl", "T"]             },
+    { Text = "Close",   Action = ["LeftCtrl", "W"]             },
+    { Text = "Find",    Action = ["LeftCtrl", "F"]             },
+]
+
+[Apps.Cursor]
+Keys = [
+    { Text = "Terminal",  Action = ["LeftCtrl", "Grave"]              },
+    { Text = "Explorer",  Action = ["LeftCtrl", "LeftShift", "E"]     },
+    { Text = "Search",    Action = ["LeftCtrl", "LeftShift", "F"]     },
+    { Text = "Problems",  Action = ["LeftCtrl", "LeftShift", "M"]     },
+    { Text = "Git",       Action = ["LeftCtrl", "LeftShift", "G"]     },
+]
+
+[Apps.Alacritty]
+Keys = [
+    { Text = "Copy",     Action = ["LeftCtrl", "LeftShift", "C"]  },
+    { Text = "Paste",    Action = ["LeftCtrl", "LeftShift", "V"]  },
+    { Text = "New Tab",  Action = ["LeftCtrl", "LeftShift", "T"]  },
+]
+
+[Animations]
+Enable = true
+DurationMs = 150

@@ -12,7 +12,7 @@ use serde::{
     de::{self, Visitor},
     Deserialize, Deserializer,
 };
-use std::{fmt, fs::read_to_string, os::fd::AsFd};
+use std::{collections::HashMap, fmt, fs::read_to_string, os::fd::AsFd};
 
 const USER_CFG_PATH: &str = "/etc/tiny-dfr/config.toml";
 
@@ -22,6 +22,11 @@ pub struct Config {
     pub font_face: FontFace,
     pub adaptive_brightness: bool,
     pub active_brightness: u32,
+    pub control_strip_keys: Vec<ButtonConfig>,
+    pub expanded_strip_keys: Vec<ButtonConfig>,
+    pub app_configs: HashMap<String, Vec<ButtonConfig>>,
+    pub enable_animations: bool,
+    pub animation_duration_ms: u32,
 }
 
 #[derive(Deserialize)]
@@ -35,6 +40,29 @@ struct ConfigProxy {
     active_brightness: Option<u32>,
     primary_layer_keys: Option<Vec<ButtonConfig>>,
     media_layer_keys: Option<Vec<ButtonConfig>>,
+    control_strip: Option<ControlStripProxy>,
+    apps: Option<HashMap<String, AppProxy>>,
+    animations: Option<AnimationsProxy>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ControlStripProxy {
+    keys: Option<Vec<ButtonConfig>>,
+    expanded_keys: Option<Vec<ButtonConfig>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct AppProxy {
+    keys: Vec<ButtonConfig>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct AnimationsProxy {
+    enable: Option<bool>,
+    duration_ms: Option<u32>,
 }
 
 fn array_or_single<'de, D>(deserializer: D) -> Result<Vec<Key>, D::Error>
@@ -64,7 +92,7 @@ where
     deserializer.deserialize_any(ArrayOrSingle)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 #[serde(rename_all = "PascalCase")]
 pub struct ButtonConfig {
     #[serde(alias = "Svg")]
@@ -74,6 +102,7 @@ pub struct ButtonConfig {
     pub time: Option<String>,
     pub battery: Option<String>,
     pub locale: Option<String>,
+    pub slider: Option<String>,
     #[serde(deserialize_with = "array_or_single", default)]
     pub action: Vec<Key>,
     pub stretch: Option<usize>,
@@ -94,7 +123,94 @@ fn load_font(name: &str) -> FontFace {
     FontFace::create_from_ft(&face).unwrap()
 }
 
-fn load_config(width: u16) -> (Config, [FunctionLayer; 2]) {
+fn default_control_strip_keys() -> Vec<ButtonConfig> {
+    vec![
+        ButtonConfig {
+            icon: Some("volume_down".into()),
+            text: None, theme: None, time: None, battery: None,
+            locale: None, slider: None,
+            action: vec![Key::VolumeDown],
+            stretch: None,
+        },
+        ButtonConfig {
+            icon: Some("volume_up".into()),
+            text: None, theme: None, time: None, battery: None,
+            locale: None, slider: None,
+            action: vec![Key::VolumeUp],
+            stretch: None,
+        },
+        ButtonConfig {
+            icon: Some("brightness_low".into()),
+            text: None, theme: None, time: None, battery: None,
+            locale: None, slider: None,
+            action: vec![Key::BrightnessDown],
+            stretch: None,
+        },
+        ButtonConfig {
+            icon: Some("brightness_high".into()),
+            text: None, theme: None, time: None, battery: None,
+            locale: None, slider: None,
+            action: vec![Key::BrightnessUp],
+            stretch: None,
+        },
+    ]
+}
+
+fn default_expanded_strip_keys() -> Vec<ButtonConfig> {
+    vec![
+        ButtonConfig {
+            icon: Some("brightness_low".into()),
+            text: None, theme: None, time: None, battery: None,
+            locale: None, slider: Some("brightness".into()),
+            action: vec![Key::BrightnessDown],
+            stretch: Some(3),
+        },
+        ButtonConfig {
+            icon: Some("volume_down".into()),
+            text: None, theme: None, time: None, battery: None,
+            locale: None, slider: Some("volume".into()),
+            action: vec![Key::VolumeDown],
+            stretch: Some(3),
+        },
+        ButtonConfig {
+            icon: Some("mic_off".into()),
+            text: None, theme: None, time: None, battery: None,
+            locale: None, slider: None,
+            action: vec![Key::MicMute],
+            stretch: None,
+        },
+        ButtonConfig {
+            icon: Some("search".into()),
+            text: None, theme: None, time: None, battery: None,
+            locale: None, slider: None,
+            action: vec![Key::Search],
+            stretch: None,
+        },
+        ButtonConfig {
+            icon: Some("fast_rewind".into()),
+            text: None, theme: None, time: None, battery: None,
+            locale: None, slider: None,
+            action: vec![Key::PreviousSong],
+            stretch: None,
+        },
+        ButtonConfig {
+            icon: Some("play_pause".into()),
+            text: None, theme: None, time: None, battery: None,
+            locale: None, slider: None,
+            action: vec![Key::PlayPause],
+            stretch: None,
+        },
+        ButtonConfig {
+            icon: Some("fast_forward".into()),
+            text: None, theme: None, time: None, battery: None,
+            locale: None, slider: None,
+            action: vec![Key::NextSong],
+            stretch: None,
+        },
+    ]
+}
+
+pub fn load_config(width: u16) -> (Config, [FunctionLayer; 2]) {
     let mut base =
         toml::from_str::<ConfigProxy>(&read_to_string("/usr/share/tiny-dfr/config.toml").unwrap())
             .unwrap();
@@ -110,10 +226,16 @@ fn load_config(width: u16) -> (Config, [FunctionLayer; 2]) {
         base.media_layer_keys = user.media_layer_keys.or(base.media_layer_keys);
         base.primary_layer_keys = user.primary_layer_keys.or(base.primary_layer_keys);
         base.active_brightness = user.active_brightness.or(base.active_brightness);
+        base.control_strip = user.control_strip.or(base.control_strip);
+        base.apps = user.apps.or(base.apps);
+        base.animations = user.animations.or(base.animations);
     };
     let mut media_layer_keys = base.media_layer_keys.unwrap();
     let mut primary_layer_keys = base.primary_layer_keys.unwrap();
-    if width >= 2170 {
+
+    let has_control_strip = base.control_strip.is_some();
+
+    if width >= 2170 && !has_control_strip {
         for layer in [&mut media_layer_keys, &mut primary_layer_keys] {
             layer.insert(
                 0,
@@ -126,6 +248,7 @@ fn load_config(width: u16) -> (Config, [FunctionLayer; 2]) {
                     time: None,
                     locale: None,
                     battery: None,
+                    slider: None,
                 },
             );
         }
@@ -137,12 +260,41 @@ fn load_config(width: u16) -> (Config, [FunctionLayer; 2]) {
     } else {
         [fkey_layer, media_layer]
     };
+
+    let control_strip_keys = base
+        .control_strip
+        .as_ref()
+        .and_then(|cs| cs.keys.clone())
+        .unwrap_or_else(default_control_strip_keys);
+
+    let expanded_strip_keys = base
+        .control_strip
+        .as_ref()
+        .and_then(|cs| cs.expanded_keys.clone())
+        .unwrap_or_else(default_expanded_strip_keys);
+
+    let app_configs: HashMap<String, Vec<ButtonConfig>> = base
+        .apps
+        .map(|apps| {
+            apps.into_iter()
+                .map(|(name, proxy)| (name, proxy.keys))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let animations = base.animations.as_ref();
+
     let cfg = Config {
         show_button_outlines: base.show_button_outlines.unwrap(),
         enable_pixel_shift: base.enable_pixel_shift.unwrap(),
         adaptive_brightness: base.adaptive_brightness.unwrap(),
         font_face: load_font(&base.font_template.unwrap()),
         active_brightness: base.active_brightness.unwrap(),
+        control_strip_keys,
+        expanded_strip_keys,
+        app_configs,
+        enable_animations: animations.and_then(|a| a.enable).unwrap_or(true),
+        animation_duration_ms: animations.and_then(|a| a.duration_ms).unwrap_or(150),
     };
     (cfg, layers)
 }
