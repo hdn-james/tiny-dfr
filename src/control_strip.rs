@@ -1,40 +1,44 @@
 use crate::config::{ButtonConfig, Config};
-use crate::slider::Slider;
+use crate::slider::SliderKind;
 use crate::{
     Button, ButtonImage, BUTTON_COLOR_ACTIVE,
-    BUTTON_COLOR_INACTIVE, BUTTON_SPACING_PX,
+    BUTTON_COLOR_INACTIVE,
 };
 use cairo::{Context, Surface};
 use drm::control::ClipRect;
 use input_linux::uinput::UInputHandle;
+use input_linux::Key;
 use std::os::fd::AsRawFd;
 
-const STRIP_SEPARATOR_WIDTH: f64 = 2.0;
-const CHEVRON_BUTTON_WIDTH: f64 = 40.0;
+const CHEVRON_WIDTH: f64 = 56.0;
+const STRIP_BUTTON_WIDTH: f64 = 130.0;
 
 pub struct ControlStrip {
     pub buttons: Vec<Button>,
-    pub sliders: Vec<(usize, Slider)>,
-    virtual_button_count: usize,
+    pub slider_triggers: Vec<(usize, SliderKind)>,
     pub x_offset: f64,
     pub width: f64,
+    mute_button_idx: Option<usize>,
+    volume_slider_idx: Option<usize>,
 }
 
 impl ControlStrip {
     pub fn new(keys: &[ButtonConfig], total_width: u16) -> ControlStrip {
-        let strip_width = (total_width as f64 * 0.25).round();
+        let strip_width = keys.len() as f64 * STRIP_BUTTON_WIDTH + CHEVRON_WIDTH;
         let x_offset = total_width as f64 - strip_width;
 
-        let mut virtual_button_count = 0;
-        let mut sliders = Vec::new();
+        let mut slider_triggers = Vec::new();
         let buttons: Vec<Button> = keys
             .iter()
             .enumerate()
             .map(|(idx, cfg)| {
-                let stretch = cfg.stretch.unwrap_or(1).max(1);
-                virtual_button_count += stretch;
                 if let Some(ref slider_type) = cfg.slider {
-                    sliders.push((idx, Slider::new(slider_type)));
+                    let kind = match slider_type.as_str() {
+                        "brightness" => SliderKind::Brightness,
+                        "volume" => SliderKind::Volume,
+                        _ => SliderKind::Volume,
+                    };
+                    slider_triggers.push((idx, kind));
                 }
                 Button::with_config(cfg.clone())
             })
@@ -44,12 +48,21 @@ impl ControlStrip {
             panic!("Control strip must have at least one button");
         }
 
+        let mute_button_idx = keys.iter().enumerate()
+            .find(|(_, cfg)| cfg.action.contains(&Key::Mute))
+            .map(|(i, _)| i);
+
+        let volume_slider_idx = slider_triggers.iter()
+            .find(|(_, k)| matches!(k, SliderKind::Volume))
+            .map(|(i, _)| *i);
+
         ControlStrip {
             buttons,
-            sliders,
-            virtual_button_count,
+            slider_triggers,
             x_offset,
             width: strip_width,
+            mute_button_idx,
+            volume_slider_idx,
         }
     }
 
@@ -65,66 +78,70 @@ impl ControlStrip {
         c.translate(height as f64, 0.0);
         c.rotate((90.0f64).to_radians());
 
-        let strip_width = self.width - STRIP_SEPARATOR_WIDTH - CHEVRON_BUTTON_WIDTH;
-        let btn_count = self.virtual_button_count;
-        let virtual_button_width = (strip_width
-            - (BUTTON_SPACING_PX as f64 * (btn_count.saturating_sub(1)) as f64))
-            / btn_count as f64;
-
         let radius = 8.0f64;
         let bot = (height as f64) * 0.15;
         let top = (height as f64) * 0.85;
+
+        // Chevron is leftmost, buttons come after
+        let chevron_left = self.x_offset;
+        let buttons_base_x = self.x_offset + CHEVRON_WIDTH;
 
         if complete_redraw {
             c.set_source_rgb(0.0, 0.0, 0.0);
             c.rectangle(self.x_offset, 0.0, self.width, height as f64);
             c.fill().unwrap();
 
-            // Draw separator line
-            c.set_source_rgb(0.15, 0.15, 0.15);
-            c.rectangle(self.x_offset, bot, STRIP_SEPARATOR_WIDTH, top - bot);
-            c.fill().unwrap();
-
-            // Draw chevron expand button
-            let chevron_x = self.x_offset + STRIP_SEPARATOR_WIDTH;
+            // Draw chevron button (rightmost in strip)
             c.set_source_rgb(BUTTON_COLOR_INACTIVE, BUTTON_COLOR_INACTIVE, BUTTON_COLOR_INACTIVE);
-            let chevron_left = chevron_x + 4.0;
-            let chevron_right = chevron_x + CHEVRON_BUTTON_WIDTH - 4.0;
             c.new_sub_path();
-            c.arc(chevron_right - radius, bot, radius, (-90.0f64).to_radians(), (0.0f64).to_radians());
-            c.arc(chevron_right - radius, top, radius, (0.0f64).to_radians(), (90.0f64).to_radians());
-            c.arc(chevron_left + radius, top, radius, (90.0f64).to_radians(), (180.0f64).to_radians());
-            c.arc(chevron_left + radius, bot, radius, (180.0f64).to_radians(), (270.0f64).to_radians());
+            let cl = chevron_left + 2.0;
+            let cr = chevron_left + CHEVRON_WIDTH - 4.0;
+            c.arc(cr - radius, bot, radius, (-90.0f64).to_radians(), (0.0f64).to_radians());
+            c.arc(cr - radius, top, radius, (0.0f64).to_radians(), (90.0f64).to_radians());
+            c.arc(cl + radius, top, radius, (90.0f64).to_radians(), (180.0f64).to_radians());
+            c.arc(cl + radius, bot, radius, (180.0f64).to_radians(), (270.0f64).to_radians());
             c.close_path();
             c.fill().unwrap();
 
-            // Draw chevron arrow "<"
+            // Draw ">" arrow - use SF Symbol if available
             c.set_source_rgb(0.7, 0.7, 0.7);
-            let cx = chevron_x + CHEVRON_BUTTON_WIDTH / 2.0;
-            let cy = height as f64 / 2.0;
-            c.move_to(cx + 4.0, cy - 8.0);
-            c.line_to(cx - 4.0, cy);
-            c.line_to(cx + 4.0, cy + 8.0);
-            c.set_line_width(2.0);
-            c.stroke().unwrap();
+            if let (Some(face), Some(ch)) = (config.sf_symbols_face.as_ref(), crate::config::sf_symbol_char("chevron_left")) {
+                c.set_font_face(face);
+                let target = 18.0;
+                c.set_font_size(target);
+                let s = ch.to_string();
+                let ext = c.text_extents(&s).unwrap();
+                if ext.width() > 0.0 && ext.height() > 0.0 {
+                    let scale = target / ext.width().max(ext.height());
+                    c.set_font_size(target * scale);
+                    let ext = c.text_extents(&s).unwrap();
+                    let cx = chevron_left + CHEVRON_WIDTH / 2.0;
+                    c.move_to(
+                        (cx - ext.width() / 2.0 - ext.x_bearing()).round(),
+                        (height as f64 / 2.0 - ext.height() / 2.0 - ext.y_bearing()).round(),
+                    );
+                    c.show_text(&s).unwrap();
+                }
+            } else {
+                let cx = chevron_left + CHEVRON_WIDTH / 2.0;
+                let cy = height as f64 / 2.0;
+                c.move_to(cx - 4.0, cy - 8.0);
+                c.line_to(cx + 4.0, cy);
+                c.line_to(cx - 4.0, cy + 8.0);
+                c.set_line_width(2.0);
+                c.stroke().unwrap();
+            }
         }
 
         c.set_font_face(&config.font_face);
         c.set_font_size(28.0);
 
-        let base_x = self.x_offset + STRIP_SEPARATOR_WIDTH + CHEVRON_BUTTON_WIDTH;
-        let mut virtual_idx = 0;
-
         for (i, button) in self.buttons.iter_mut().enumerate() {
-            let stretch = 1; // simplified; real stretch from config
             if !button.changed && !complete_redraw {
-                virtual_idx += stretch;
                 continue;
             }
 
-            let left_edge = base_x
-                + (virtual_idx as f64 * (virtual_button_width + BUTTON_SPACING_PX as f64)).floor();
-            let button_width = virtual_button_width;
+            let left_edge = buttons_base_x + i as f64 * STRIP_BUTTON_WIDTH;
 
             let color = if button.active {
                 BUTTON_COLOR_ACTIVE
@@ -136,27 +153,25 @@ impl ControlStrip {
 
             if !complete_redraw {
                 c.set_source_rgb(0.0, 0.0, 0.0);
-                c.rectangle(left_edge, bot - radius, button_width, top - bot + radius * 2.0);
+                c.rectangle(left_edge, bot - radius, STRIP_BUTTON_WIDTH, top - bot + radius * 2.0);
                 c.fill().unwrap();
             }
 
-            if let Some((_, slider)) = self.sliders.iter().find(|(idx, _)| *idx == i) {
-                slider.draw(&c, left_edge, bot, button_width, top - bot, radius);
-            } else if !matches!(button.image, ButtonImage::Spacer) {
+            if !matches!(button.image, ButtonImage::Spacer) {
                 button.set_background_color(&c, color);
                 c.new_sub_path();
-                let left = left_edge + radius;
-                let right = (left_edge + button_width.ceil()) - radius;
-                c.arc(right, bot, radius, (-90.0f64).to_radians(), (0.0f64).to_radians());
-                c.arc(right, top, radius, (0.0f64).to_radians(), (90.0f64).to_radians());
-                c.arc(left, top, radius, (90.0f64).to_radians(), (180.0f64).to_radians());
-                c.arc(left, bot, radius, (180.0f64).to_radians(), (270.0f64).to_radians());
+                let l = left_edge + 2.0;
+                let r = left_edge + STRIP_BUTTON_WIDTH - 2.0;
+                c.arc(r - radius, bot, radius, (-90.0f64).to_radians(), (0.0f64).to_radians());
+                c.arc(r - radius, top, radius, (0.0f64).to_radians(), (90.0f64).to_radians());
+                c.arc(l + radius, top, radius, (90.0f64).to_radians(), (180.0f64).to_radians());
+                c.arc(l + radius, bot, radius, (180.0f64).to_radians(), (270.0f64).to_radians());
                 c.close_path();
                 c.fill().unwrap();
             }
 
             c.set_source_rgb(1.0, 1.0, 1.0);
-            button.render(&c, height, left_edge, button_width.ceil() as u64, 0.0);
+            button.render_with_sf(&c, height, left_edge, STRIP_BUTTON_WIDTH.ceil() as u64, 0.0, config.sf_symbols_face.as_ref());
             button.changed = false;
 
             if !complete_redraw {
@@ -164,11 +179,9 @@ impl ControlStrip {
                     height as u16 - top as u16 - radius as u16,
                     left_edge as u16,
                     height as u16 - bot as u16 + radius as u16,
-                    left_edge as u16 + button_width as u16,
+                    left_edge as u16 + STRIP_BUTTON_WIDTH as u16,
                 ));
             }
-
-            virtual_idx += stretch;
         }
 
         if complete_redraw {
@@ -184,41 +197,33 @@ impl ControlStrip {
     }
 
     pub fn hit(&self, height: u16, x: f64, y: f64) -> Option<StripHit> {
-        if x < self.x_offset {
+        if x < self.x_offset || y < 0.1 * height as f64 || y > 0.9 * height as f64 {
             return None;
         }
 
-        let chevron_end = self.x_offset + STRIP_SEPARATOR_WIDTH + CHEVRON_BUTTON_WIDTH;
+        // Chevron on the left, then buttons
+        let chevron_end = self.x_offset + CHEVRON_WIDTH;
         if x < chevron_end {
-            if y > 0.1 * height as f64 && y < 0.9 * height as f64 {
-                return Some(StripHit::Chevron);
-            }
-            return None;
+            return Some(StripHit::Chevron);
         }
 
-        let base_x = chevron_end;
-        let strip_width = self.width - STRIP_SEPARATOR_WIDTH - CHEVRON_BUTTON_WIDTH;
-        let btn_count = self.virtual_button_count;
-        let virtual_button_width = (strip_width
-            - (BUTTON_SPACING_PX as f64 * btn_count.saturating_sub(1) as f64))
-            / btn_count as f64;
-
-        let rel_x = x - base_x;
-        if rel_x < 0.0 || y < 0.1 * height as f64 || y > 0.9 * height as f64 {
-            return None;
-        }
-
-        let idx = (rel_x / (virtual_button_width + BUTTON_SPACING_PX as f64)) as usize;
+        let rel_x = x - chevron_end;
+        let idx = (rel_x / STRIP_BUTTON_WIDTH) as usize;
         if idx < self.buttons.len() {
-            if self.sliders.iter().any(|(si, _)| *si == idx) {
-                let left = base_x + idx as f64 * (virtual_button_width + BUTTON_SPACING_PX as f64);
-                let fraction = ((x - left) / virtual_button_width).clamp(0.0, 1.0);
-                return Some(StripHit::Slider(idx, fraction));
+            if self.slider_triggers.iter().any(|(si, _)| *si == idx) {
+                return Some(StripHit::SliderTrigger(idx));
             }
             Some(StripHit::Button(idx))
         } else {
             None
         }
+    }
+
+    pub fn get_slider_kind(&self, idx: usize) -> Option<SliderKind> {
+        self.slider_triggers
+            .iter()
+            .find(|(si, _)| *si == idx)
+            .map(|(_, kind)| kind.clone())
     }
 
     pub fn set_button_active<F: AsRawFd>(
@@ -229,6 +234,46 @@ impl ControlStrip {
     ) {
         if idx < self.buttons.len() {
             self.buttons[idx].set_active(uinput, active);
+        }
+    }
+
+    pub fn refresh_dynamic_icons(&mut self) {
+        let muted = crate::slider::is_muted();
+        let volume = crate::slider::current_volume();
+
+        // Mute button: show muted/unmuted icon
+        if let Some(idx) = self.mute_button_idx {
+            let icon_name = if muted { "volume_off" } else { "volume_up" };
+            self.update_sf_icon(idx, icon_name);
+        }
+
+        // Volume slider button: show level-appropriate speaker icon
+        if let Some(idx) = self.volume_slider_idx {
+            let icon_name = if muted {
+                "volume_off"
+            } else if volume <= 0.01 {
+                "volume_none"
+            } else if volume < 0.34 {
+                "volume_down"
+            } else if volume < 0.67 {
+                "volume_medium"
+            } else {
+                "volume_up"
+            };
+            self.update_sf_icon(idx, icon_name);
+        }
+    }
+
+    fn update_sf_icon(&mut self, idx: usize, icon_name: &str) {
+        if let Some(ch) = crate::config::sf_symbol_char(icon_name) {
+            let needs_update = match &self.buttons[idx].image {
+                ButtonImage::SfSymbol(c) => *c != ch,
+                _ => false,
+            };
+            if needs_update {
+                self.buttons[idx].image = ButtonImage::SfSymbol(ch);
+                self.buttons[idx].changed = true;
+            }
         }
     }
 
@@ -243,5 +288,5 @@ impl ControlStrip {
 pub enum StripHit {
     Chevron,
     Button(usize),
-    Slider(usize, f64),
+    SliderTrigger(usize),
 }

@@ -38,19 +38,23 @@ MediaLayerKeys = [
 
 [ControlStrip]
 Keys = [
-    { Icon = "volume_down",     Action = "VolumeDown"     },
-    { Icon = "volume_up",       Action = "VolumeUp"       },
-    { Icon = "brightness_low",  Action = "BrightnessDown" },
-    { Icon = "brightness_high", Action = "BrightnessUp"   },
+    { Icon = "brightness_high", Action = "BrightnessUp", Slider = "brightness" },
+    { Icon = "volume_up",       Action = "VolumeUp",     Slider = "volume" },
+    { Icon = "volume_off",      Action = "Mute" },
 ]
 ExpandedKeys = [
-    { Slider = "brightness", Icon = "brightness_high", Action = "BrightnessDown", Stretch = 3 },
-    { Slider = "volume",     Icon = "volume_up",       Action = "VolumeDown",     Stretch = 3 },
-    { Icon = "mic_off",         Action = "MicMute"        },
-    { Icon = "search",          Action = "Search"         },
-    { Icon = "fast_rewind",     Action = "PreviousSong"   },
-    { Icon = "play_pause",      Action = "PlayPause"      },
-    { Icon = "fast_forward",    Action = "NextSong"       },
+    { Icon = "brightness_low",  Action = "BrightnessDown", Group = 0 },
+    { Icon = "brightness_high", Action = "BrightnessUp",   Group = 0 },
+    { Icon = "backlight_low",   Action = "IllumDown",      Group = 1 },
+    { Icon = "backlight_high",  Action = "IllumUp",        Group = 1 },
+    { Icon = "mic_off",         Action = "MicMute",        Group = 2 },
+    { Icon = "search",          Action = "Search",         Group = 2 },
+    { Icon = "fast_rewind",     Action = "PreviousSong",   Group = 3 },
+    { Icon = "play_pause",      Action = "PlayPause",      Group = 3 },
+    { Icon = "fast_forward",    Action = "NextSong",       Group = 3 },
+    { Icon = "volume_down",     Action = "VolumeDown",     Group = 4 },
+    { Icon = "volume_up",       Action = "VolumeUp",       Group = 4 },
+    { Icon = "volume_off",      Action = "Mute",           Group = 4 },
 ]
 
 [Apps.firefox]

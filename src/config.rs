@@ -20,6 +20,7 @@ pub struct Config {
     pub show_button_outlines: bool,
     pub enable_pixel_shift: bool,
     pub font_face: FontFace,
+    pub sf_symbols_face: Option<FontFace>,
     pub adaptive_brightness: bool,
     pub active_brightness: u32,
     pub control_strip_keys: Vec<ButtonConfig>,
@@ -106,6 +107,7 @@ pub struct ButtonConfig {
     #[serde(deserialize_with = "array_or_single", default)]
     pub action: Vec<Key>,
     pub stretch: Option<usize>,
+    pub group: Option<usize>,
 }
 
 fn load_font(name: &str) -> FontFace {
@@ -123,89 +125,164 @@ fn load_font(name: &str) -> FontFace {
     FontFace::create_from_ft(&face).unwrap()
 }
 
+const SF_SYMBOLS_FONT_PATH: &str = "/usr/share/tiny-dfr/SFSymbolsFallback.otf";
+
+fn load_sf_symbols() -> Option<FontFace> {
+    let path = std::path::Path::new(SF_SYMBOLS_FONT_PATH);
+    if !path.exists() {
+        println!("SF Symbols font not found at {SF_SYMBOLS_FONT_PATH}, using SVG icons");
+        return None;
+    }
+    let ft_library = FtLibrary::init().ok()?;
+    let face = ft_library.new_face(SF_SYMBOLS_FONT_PATH, 0).ok()?;
+    let font_face = FontFace::create_from_ft(&face).ok()?;
+    println!("Loaded SF Symbols font from {SF_SYMBOLS_FONT_PATH}");
+    Some(font_face)
+}
+
+pub fn sf_symbol_char(icon_name: &str) -> Option<char> {
+    let cp: u32 = match icon_name {
+        "brightness_high"  => 0x1001AE, // sun.max.fill
+        "brightness_low"   => 0x1001AC, // sun.min.fill
+        "volume_up"        => 0x1002A9, // speaker.wave.3.fill
+        "volume_off"       => 0x1002A3, // speaker.slash.fill
+        "volume_down"      => 0x1002A5, // speaker.wave.1.fill
+        "volume_none"      => 0x1002A1, // speaker.fill (no waves)
+        "volume_medium"    => 0x1002A7, // speaker.wave.2.fill
+        "mic_off"          => 0x1002B3, // mic.slash.fill
+        "mic_on"           => 0x1002B1, // mic.fill
+        "escape"           => 0x1001A7, // escape
+        "search"           => 0x1002AB, // magnifyingglass
+        "play_pause"       => 0x100288, // playpause.fill
+        "play"             => 0x100284, // play.fill
+        "pause"            => 0x100285, // pause.fill
+        "fast_rewind"      => 0x10028A, // backward.fill
+        "fast_forward"     => 0x10028C, // forward.fill
+        "backlight_low"    => 0x1001ED, // light.min
+        "backlight_high"   => 0x1001EE, // light.max
+        "chevron_left"     => 0x100192, // chevron.compact.left
+        "xmark"            => 0x100061, // xmark.circle.fill
+        _ => return None,
+    };
+    char::from_u32(cp)
+}
+
 fn default_control_strip_keys() -> Vec<ButtonConfig> {
     vec![
         ButtonConfig {
-            icon: Some("volume_down".into()),
+            icon: Some("brightness_high".into()),
             text: None, theme: None, time: None, battery: None,
-            locale: None, slider: None,
-            action: vec![Key::VolumeDown],
-            stretch: None,
+            locale: None, slider: Some("brightness".into()),
+            action: vec![Key::BrightnessUp],
+            stretch: None, group: None,
         },
         ButtonConfig {
             icon: Some("volume_up".into()),
             text: None, theme: None, time: None, battery: None,
-            locale: None, slider: None,
+            locale: None, slider: Some("volume".into()),
             action: vec![Key::VolumeUp],
-            stretch: None,
+            stretch: None, group: None,
         },
         ButtonConfig {
-            icon: Some("brightness_low".into()),
+            icon: Some("volume_off".into()),
             text: None, theme: None, time: None, battery: None,
             locale: None, slider: None,
-            action: vec![Key::BrightnessDown],
-            stretch: None,
-        },
-        ButtonConfig {
-            icon: Some("brightness_high".into()),
-            text: None, theme: None, time: None, battery: None,
-            locale: None, slider: None,
-            action: vec![Key::BrightnessUp],
-            stretch: None,
+            action: vec![Key::Mute],
+            stretch: None, group: None,
         },
     ]
 }
 
 fn default_expanded_strip_keys() -> Vec<ButtonConfig> {
     vec![
+        // Group 0: Brightness
         ButtonConfig {
             icon: Some("brightness_low".into()),
             text: None, theme: None, time: None, battery: None,
-            locale: None, slider: Some("brightness".into()),
+            locale: None, slider: None,
             action: vec![Key::BrightnessDown],
-            stretch: Some(3),
+            stretch: None, group: Some(0),
         },
         ButtonConfig {
-            icon: Some("volume_down".into()),
+            icon: Some("brightness_high".into()),
             text: None, theme: None, time: None, battery: None,
-            locale: None, slider: Some("volume".into()),
-            action: vec![Key::VolumeDown],
-            stretch: Some(3),
+            locale: None, slider: None,
+            action: vec![Key::BrightnessUp],
+            stretch: None, group: Some(0),
         },
+        // Group 1: Keyboard backlight
+        ButtonConfig {
+            icon: Some("backlight_low".into()),
+            text: None, theme: None, time: None, battery: None,
+            locale: None, slider: None,
+            action: vec![Key::IllumDown],
+            stretch: None, group: Some(1),
+        },
+        ButtonConfig {
+            icon: Some("backlight_high".into()),
+            text: None, theme: None, time: None, battery: None,
+            locale: None, slider: None,
+            action: vec![Key::IllumUp],
+            stretch: None, group: Some(1),
+        },
+        // Group 2: Specific
         ButtonConfig {
             icon: Some("mic_off".into()),
             text: None, theme: None, time: None, battery: None,
             locale: None, slider: None,
             action: vec![Key::MicMute],
-            stretch: None,
+            stretch: None, group: Some(2),
         },
         ButtonConfig {
             icon: Some("search".into()),
             text: None, theme: None, time: None, battery: None,
             locale: None, slider: None,
             action: vec![Key::Search],
-            stretch: None,
+            stretch: None, group: Some(2),
         },
+        // Group 3: Media
         ButtonConfig {
             icon: Some("fast_rewind".into()),
             text: None, theme: None, time: None, battery: None,
             locale: None, slider: None,
             action: vec![Key::PreviousSong],
-            stretch: None,
+            stretch: None, group: Some(3),
         },
         ButtonConfig {
             icon: Some("play_pause".into()),
             text: None, theme: None, time: None, battery: None,
             locale: None, slider: None,
             action: vec![Key::PlayPause],
-            stretch: None,
+            stretch: None, group: Some(3),
         },
         ButtonConfig {
             icon: Some("fast_forward".into()),
             text: None, theme: None, time: None, battery: None,
             locale: None, slider: None,
             action: vec![Key::NextSong],
-            stretch: None,
+            stretch: None, group: Some(3),
+        },
+        // Group 4: Volume
+        ButtonConfig {
+            icon: Some("volume_down".into()),
+            text: None, theme: None, time: None, battery: None,
+            locale: None, slider: None,
+            action: vec![Key::VolumeDown],
+            stretch: None, group: Some(4),
+        },
+        ButtonConfig {
+            icon: Some("volume_up".into()),
+            text: None, theme: None, time: None, battery: None,
+            locale: None, slider: None,
+            action: vec![Key::VolumeUp],
+            stretch: None, group: Some(4),
+        },
+        ButtonConfig {
+            icon: Some("volume_off".into()),
+            text: None, theme: None, time: None, battery: None,
+            locale: None, slider: None,
+            action: vec![Key::Mute],
+            stretch: None, group: Some(4),
         },
     ]
 }
@@ -235,7 +312,9 @@ pub fn load_config(width: u16) -> (Config, [FunctionLayer; 2]) {
 
     let has_control_strip = base.control_strip.is_some();
 
-    if width >= 2170 && !has_control_strip {
+    // On wide screens (>= 2170), Esc is always rendered separately by draw_esc_key,
+    // so only insert it into function layers on narrow screens without a control strip.
+    if width < 2170 && !has_control_strip {
         for layer in [&mut media_layer_keys, &mut primary_layer_keys] {
             layer.insert(
                 0,
@@ -249,6 +328,7 @@ pub fn load_config(width: u16) -> (Config, [FunctionLayer; 2]) {
                     locale: None,
                     battery: None,
                     slider: None,
+                    group: None,
                 },
             );
         }
@@ -289,6 +369,7 @@ pub fn load_config(width: u16) -> (Config, [FunctionLayer; 2]) {
         enable_pixel_shift: base.enable_pixel_shift.unwrap(),
         adaptive_brightness: base.adaptive_brightness.unwrap(),
         font_face: load_font(&base.font_template.unwrap()),
+        sf_symbols_face: load_sf_symbols(),
         active_brightness: base.active_brightness.unwrap(),
         control_strip_keys,
         expanded_strip_keys,

@@ -1,5 +1,5 @@
 use anyhow::{anyhow, Result};
-use cairo::{Antialias, Context, Format, ImageSurface, Surface};
+use cairo::{Antialias, Context, FontFace, Format, ImageSurface, Surface};
 use chrono::{Local, Locale, Timelike, format::{StrftimeItems, Item as ChronoItem}};
 use drm::control::ClipRect;
 use freedesktop_icons::lookup;
@@ -21,6 +21,7 @@ use nix::{
     sys::{
         epoll::{Epoll, EpollCreateFlags, EpollEvent, EpollFlags},
         signal::{SigSet, Signal},
+        signalfd::{SfdFlags, SignalFd},
     },
 };
 use privdrop::PrivDrop;
@@ -53,6 +54,7 @@ use crate::config::ConfigManager;
 use crate::control_strip::{ControlStrip, StripHit};
 use crate::hyprland::HyprlandListener;
 use crate::mpris::MprisWatcher;
+use crate::slider::Slider;
 use backlight::BacklightManager;
 use config::{ButtonConfig, Config};
 use display::DrmBackend;
@@ -65,8 +67,10 @@ const ESC_COLOR_INACTIVE: f64 = 0.120;
 const ICON_SIZE: i32 = 48;
 const TIMEOUT_MS: i32 = 10 * 1000;
 
-const ESC_WIDTH_PX: f64 = 100.0;
-const ESC_GAP_PX: f64 = 12.0;
+const ESC_WIDTH_PX: f64 = 110.0;
+const ESC_GAP_PX: f64 = 6.0;
+const CLOSE_BUTTON_WIDTH: f64 = 72.0;
+const CLOSE_GAP_PX: f64 = 4.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BatteryState {
@@ -99,6 +103,7 @@ impl BatteryIconMode {
 
 enum ButtonImage {
     Text(String),
+    SfSymbol(char),
     Svg(Handle),
     Bitmap(ImageSurface),
     Time(Vec<ChronoItem<'static>>, Locale),
@@ -112,6 +117,7 @@ pub struct Button {
     changed: bool,
     active: bool,
     action: Vec<Key>,
+    pub group: Option<usize>,
 }
 
 fn try_load_svg(path: &str) -> Result<ButtonImage> {
@@ -250,11 +256,18 @@ fn get_battery_state(battery: &str) -> (u32, BatteryState) {
 
 impl Button {
     pub fn with_config(cfg: ButtonConfig) -> Button {
-        if let Some(text) = cfg.text {
+        let group = cfg.group;
+        let mut btn = if let Some(text) = cfg.text {
             Button::new_text(text, cfg.action)
         } else if let Some(icon) = cfg.icon {
-            if cfg.slider.is_some() {
-                Button::new_spacer_with_action(cfg.action)
+            if let Some(ch) = config::sf_symbol_char(&icon) {
+                Button {
+                    action: cfg.action,
+                    active: false,
+                    changed: false,
+                    image: ButtonImage::SfSymbol(ch),
+                    group: None,
+                }
             } else {
                 Button::new_icon(&icon, cfg.theme, cfg.action)
             }
@@ -268,7 +281,9 @@ impl Button {
             }
         } else {
             Button::new_spacer()
-        }
+        };
+        btn.group = group;
+        btn
     }
     fn new_spacer() -> Button {
         Button {
@@ -276,6 +291,7 @@ impl Button {
             active: false,
             changed: false,
             image: ButtonImage::Spacer,
+            group: None,
         }
     }
     fn new_spacer_with_action(action: Vec<Key>) -> Button {
@@ -284,6 +300,7 @@ impl Button {
             active: false,
             changed: false,
             image: ButtonImage::Spacer,
+            group: None,
         }
     }
     pub fn new_text(text: String, action: Vec<Key>) -> Button {
@@ -292,6 +309,7 @@ impl Button {
             active: false,
             changed: false,
             image: ButtonImage::Text(text),
+            group: None,
         }
     }
     fn new_icon(path: impl AsRef<str>, theme: Option<impl AsRef<str>>, action: Vec<Key>) -> Button {
@@ -301,6 +319,7 @@ impl Button {
             image,
             active: false,
             changed: false,
+            group: None,
         }
     }
     fn load_battery_image(icon: &str, theme: Option<impl AsRef<str>>) -> Handle {
@@ -339,6 +358,7 @@ impl Button {
             image: ButtonImage::Battery(battery, battery_mode, BatteryImages {
                 plain, bolt, charging
             }),
+            group: None,
         }
     }
 
@@ -362,6 +382,7 @@ impl Button {
             active: false,
             changed: false,
             image: ButtonImage::Time(format_items, locale),
+            group: None,
         }
     }
 
@@ -371,6 +392,7 @@ impl Button {
             active: false,
             changed: true,
             image: ButtonImage::NowPlaying,
+            group: None,
         }
     }
 
@@ -397,7 +419,36 @@ impl Button {
         button_width: u64,
         y_shift: f64,
     ) {
+        self.render_with_sf(c, height, button_left_edge, button_width, y_shift, None)
+    }
+    pub fn render_with_sf(
+        &self,
+        c: &Context,
+        height: i32,
+        button_left_edge: f64,
+        button_width: u64,
+        y_shift: f64,
+        sf_face: Option<&FontFace>,
+    ) {
         match &self.image {
+            ButtonImage::SfSymbol(ch) => {
+                if let Some(face) = sf_face {
+                    let prev_face = c.font_face();
+                    c.set_font_face(face);
+                    let size = ICON_SIZE as f64 * 0.65;
+                    c.set_font_size(size);
+                    let s: String = ch.to_string();
+                    let extents = c.text_extents(&s).unwrap();
+                    if extents.width() > 0.0 && extents.height() > 0.0 {
+                        c.move_to(
+                            button_left_edge + (button_width as f64 / 2.0 - extents.width() / 2.0 - extents.x_bearing()).round(),
+                            y_shift + (height as f64 / 2.0 - extents.height() / 2.0 - extents.y_bearing()).round(),
+                        );
+                        let _ = c.show_text(&s);
+                    }
+                    c.set_font_face(&prev_face);
+                }
+            }
             ButtonImage::Text(text) => {
                 let extents = c.text_extents(text).unwrap();
                 c.move_to(
@@ -836,17 +887,15 @@ fn draw_esc_key(
     c.rotate((90.0f64).to_radians());
 
     let radius = 8.0f64;
-    let bot = (height as f64) * 0.20;
-    let top = (height as f64) * 0.80;
-    let left = 8.0;
-    let right = ESC_WIDTH_PX - 8.0;
+    let bot = (height as f64) * 0.15;
+    let top = (height as f64) * 0.85;
+    let left = 6.0;
+    let right = ESC_WIDTH_PX - 4.0;
 
-    // Clear area
     c.set_source_rgb(0.0, 0.0, 0.0);
     c.rectangle(0.0, 0.0, ESC_WIDTH_PX, height as f64);
     c.fill().unwrap();
 
-    // Subtler background for macOS-style esc
     let color = if active { BUTTON_COLOR_ACTIVE } else { ESC_COLOR_INACTIVE };
     c.set_source_rgb(color, color, color);
     c.new_sub_path();
@@ -857,18 +906,92 @@ fn draw_esc_key(
     c.close_path();
     c.fill().unwrap();
 
-    // "esc" label, slightly smaller font
     c.set_source_rgb(0.75, 0.75, 0.75);
-    c.set_font_face(&config.font_face);
-    c.set_font_size(26.0);
-    let extents = c.text_extents("esc").unwrap();
-    c.move_to(
-        (ESC_WIDTH_PX / 2.0 - extents.width() / 2.0).round(),
-        (height as f64 / 2.0 + extents.height() / 2.0).round(),
-    );
-    c.show_text("esc").unwrap();
+    if let (Some(face), Some(ch)) = (config.sf_symbols_face.as_ref(), crate::config::sf_symbol_char("escape")) {
+        c.set_font_face(face);
+        c.set_font_size(28.0);
+        let s = ch.to_string();
+        let extents = c.text_extents(&s).unwrap();
+        c.move_to(
+            (ESC_WIDTH_PX / 2.0 - extents.width() / 2.0 - extents.x_bearing()).round(),
+            (height as f64 / 2.0 - extents.height() / 2.0 - extents.y_bearing()).round(),
+        );
+        c.show_text(&s).unwrap();
+    } else {
+        c.set_font_face(&config.font_face);
+        c.set_font_size(28.0);
+        let extents = c.text_extents("esc").unwrap();
+        c.move_to(
+            (ESC_WIDTH_PX / 2.0 - extents.width() / 2.0).round(),
+            (height as f64 / 2.0 + extents.height() / 2.0).round(),
+        );
+        c.show_text("esc").unwrap();
+    }
 
     vec![ClipRect::new(0, 0, height as u16, ESC_WIDTH_PX as u16)]
+}
+
+fn draw_close_button(
+    config: &Config,
+    surface: &Surface,
+    height: i32,
+    x_start: f64,
+    active: bool,
+) -> Vec<ClipRect> {
+    let c = Context::new(surface).unwrap();
+    c.translate(height as f64, 0.0);
+    c.rotate((90.0f64).to_radians());
+
+    let radius = 8.0f64;
+    let bot = (height as f64) * 0.15;
+    let top = (height as f64) * 0.85;
+    let left = x_start + 4.0;
+    let right = x_start + CLOSE_BUTTON_WIDTH - 4.0;
+
+    c.set_source_rgb(0.0, 0.0, 0.0);
+    c.rectangle(x_start, 0.0, CLOSE_BUTTON_WIDTH, height as f64);
+    c.fill().unwrap();
+
+    let color = if active { BUTTON_COLOR_ACTIVE } else { BUTTON_COLOR_INACTIVE };
+    c.set_source_rgb(color, color, color);
+    c.new_sub_path();
+    c.arc(right - radius, bot, radius, (-90.0f64).to_radians(), (0.0f64).to_radians());
+    c.arc(right - radius, top, radius, (0.0f64).to_radians(), (90.0f64).to_radians());
+    c.arc(left + radius, top, radius, (90.0f64).to_radians(), (180.0f64).to_radians());
+    c.arc(left + radius, bot, radius, (180.0f64).to_radians(), (270.0f64).to_radians());
+    c.close_path();
+    c.fill().unwrap();
+
+    // Draw "×" symbol - use SF Symbol if available
+    c.set_source_rgb(0.85, 0.85, 0.85);
+    if let (Some(face), Some(ch)) = (config.sf_symbols_face.as_ref(), config::sf_symbol_char("xmark")) {
+        c.set_font_face(face);
+        let target = 22.0;
+        c.set_font_size(target);
+        let s = ch.to_string();
+        let extents = c.text_extents(&s).unwrap();
+        if extents.width() > 0.0 && extents.height() > 0.0 {
+            let scale = target / extents.width().max(extents.height());
+            c.set_font_size(target * scale);
+            let extents = c.text_extents(&s).unwrap();
+            c.move_to(
+                (x_start + CLOSE_BUTTON_WIDTH / 2.0 - extents.width() / 2.0 - extents.x_bearing()).round(),
+                (height as f64 / 2.0 - extents.height() / 2.0 - extents.y_bearing()).round(),
+            );
+            c.show_text(&s).unwrap();
+        }
+    } else {
+        c.set_font_face(&config.font_face);
+        c.set_font_size(28.0);
+        let extents = c.text_extents("\u{00D7}").unwrap();
+        c.move_to(
+            (x_start + CLOSE_BUTTON_WIDTH / 2.0 - extents.width() / 2.0).round(),
+            (height as f64 / 2.0 + extents.height() / 2.0).round(),
+        );
+        c.show_text("\u{00D7}").unwrap();
+    }
+
+    vec![ClipRect::new(0, x_start as u16, height as u16, (x_start + CLOSE_BUTTON_WIDTH) as u16)]
 }
 
 struct Interface;
@@ -925,18 +1048,253 @@ where
     );
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
 enum TouchBarMode {
     Normal,
+    SliderOverlay,
     ExpandedStrip,
 }
 
 #[derive(Clone, Copy)]
 enum TouchTarget {
     Esc,
+    Close,
     AppZone(usize, usize),
     Strip(StripHit),
+    SliderDrag,
     ExpandedStrip(usize),
+}
+
+fn setup_pipewire_access() {
+    // Make PipeWire socket reachable by adding traverse permission (o+x)
+    // on /run/user/<uid>/ before dropping to nobody. The socket itself is
+    // world-writable; only the directory blocks traversal.
+    let run_user = Path::new("/run/user");
+    if !run_user.exists() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(run_user) else { return };
+    for entry in entries.flatten() {
+        let sock = entry.path().join("pipewire-0");
+        if sock.exists() {
+            let dir = entry.path();
+            let result = std::process::Command::new("chmod")
+                .args(["o+x", &dir.to_string_lossy()])
+                .output();
+            match result {
+                Ok(out) if out.status.success() => {
+                    println!("Added traverse permission on {} for PipeWire access", dir.display());
+                }
+                _ => {
+                    println!("Could not chmod {}, volume control may not work", dir.display());
+                }
+            }
+        }
+    }
+}
+
+enum ExpandedHit {
+    Close,
+    Button(usize),
+}
+
+struct ExpandedHitRegion {
+    x_start: f64,
+    x_end: f64,
+    hit: ExpandedHit,
+}
+
+fn draw_grouped_expanded(
+    config: &Config,
+    layer: &mut FunctionLayer,
+    surface: &Surface,
+    width: i32,
+    height: i32,
+    x_offset: f64,
+    close_active: bool,
+    complete_redraw: bool,
+) -> Vec<ExpandedHitRegion> {
+    let c = match Context::new(surface) {
+        Ok(c) => c,
+        Err(_) => return Vec::new(),
+    };
+    c.translate(height as f64, 0.0);
+    c.rotate((90.0f64).to_radians());
+
+    let zone_width = width as f64 - x_offset;
+    let radius = 8.0f64;
+    let bot = (height as f64) * 0.15;
+    let top = (height as f64) * 0.85;
+    let group_gap = 8.0;
+
+    if complete_redraw {
+        c.set_source_rgb(0.0, 0.0, 0.0);
+        c.rectangle(x_offset, 0.0, zone_width, height as f64);
+        let _ = c.fill();
+    }
+
+    // Build groups from button.group field (preserving order)
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut group_ids: Vec<usize> = Vec::new();
+    for (i, (_, button)) in layer.buttons.iter().enumerate() {
+        let gid = button.group.unwrap_or(i + 1000);
+        if let Some(pos) = group_ids.iter().position(|&id| id == gid) {
+            groups[pos].push(i);
+        } else {
+            group_ids.push(gid);
+            groups.push(vec![i]);
+        }
+    }
+
+    let close_btn_width = 64.0;
+    let total_buttons: usize = groups.iter().map(|g| g.len()).sum();
+    let num_gaps = groups.len(); // gaps: after close, between each group
+    let total_gap_space = num_gaps as f64 * group_gap;
+    let available = zone_width - close_btn_width - total_gap_space;
+    let btn_width = available / total_buttons as f64;
+
+    let mut hit_regions: Vec<ExpandedHitRegion> = Vec::new();
+    let mut current_x = x_offset;
+
+    // Close button
+    if complete_redraw {
+        let color = if close_active { BUTTON_COLOR_ACTIVE } else { BUTTON_COLOR_INACTIVE };
+        c.set_source_rgb(color, color, color);
+        c.new_sub_path();
+        let gl = current_x + 2.0;
+        let gr = current_x + close_btn_width - 2.0;
+        c.arc(gr - radius, bot, radius, (-90.0f64).to_radians(), (0.0f64).to_radians());
+        c.arc(gr - radius, top, radius, (0.0f64).to_radians(), (90.0f64).to_radians());
+        c.arc(gl + radius, top, radius, (90.0f64).to_radians(), (180.0f64).to_radians());
+        c.arc(gl + radius, bot, radius, (180.0f64).to_radians(), (270.0f64).to_radians());
+        c.close_path();
+        let _ = c.fill();
+
+        c.set_source_rgb(0.85, 0.85, 0.85);
+        if let (Some(face), Some(ch)) = (config.sf_symbols_face.as_ref(), config::sf_symbol_char("xmark")) {
+            c.set_font_face(face);
+            let target = 22.0;
+            c.set_font_size(target);
+            let s = ch.to_string();
+            let ext = c.text_extents(&s).unwrap();
+            if ext.width() > 0.0 && ext.height() > 0.0 {
+                let scale = target / ext.width().max(ext.height());
+                c.set_font_size(target * scale);
+                let ext = c.text_extents(&s).unwrap();
+                c.move_to(
+                    (current_x + close_btn_width / 2.0 - ext.width() / 2.0 - ext.x_bearing()).round(),
+                    (height as f64 / 2.0 - ext.height() / 2.0 - ext.y_bearing()).round(),
+                );
+                let _ = c.show_text(&s);
+            }
+        } else {
+            c.set_font_face(&config.font_face);
+            c.set_font_size(28.0);
+            let ext = c.text_extents("\u{00D7}").unwrap();
+            c.move_to(
+                (current_x + close_btn_width / 2.0 - ext.width() / 2.0).round(),
+                (height as f64 / 2.0 + ext.height() / 2.0).round(),
+            );
+            let _ = c.show_text("\u{00D7}");
+        }
+    }
+    hit_regions.push(ExpandedHitRegion {
+        x_start: current_x,
+        x_end: current_x + close_btn_width,
+        hit: ExpandedHit::Close,
+    });
+    current_x += close_btn_width + group_gap;
+
+    c.set_font_face(&config.font_face);
+    c.set_font_size(28.0);
+
+    for (gi, btn_indices) in groups.iter().enumerate() {
+        let group_width = btn_indices.len() as f64 * btn_width;
+
+        if complete_redraw {
+            let color = BUTTON_COLOR_INACTIVE;
+            c.set_source_rgb(color, color, color);
+            c.new_sub_path();
+            let gl = current_x + 2.0;
+            let gr = current_x + group_width - 2.0;
+            c.arc(gr - radius, bot, radius, (-90.0f64).to_radians(), (0.0f64).to_radians());
+            c.arc(gr - radius, top, radius, (0.0f64).to_radians(), (90.0f64).to_radians());
+            c.arc(gl + radius, top, radius, (90.0f64).to_radians(), (180.0f64).to_radians());
+            c.arc(gl + radius, bot, radius, (180.0f64).to_radians(), (270.0f64).to_radians());
+            c.close_path();
+            let _ = c.fill();
+        }
+
+        let group_count = btn_indices.len();
+        let g_left = current_x + 2.0;
+        let g_right = current_x + group_width - 2.0;
+
+        // Collect active state before mutable borrows
+        let active_flags: Vec<bool> = btn_indices.iter().map(|&idx| layer.buttons[idx].1.active).collect();
+
+        for (bi, &idx) in btn_indices.iter().enumerate() {
+            let bx = current_x + bi as f64 * btn_width;
+
+            if active_flags[bi] && complete_redraw {
+                let is_first = bi == 0;
+                let is_last = bi == group_count - 1;
+                c.set_source_rgb(BUTTON_COLOR_ACTIVE, BUTTON_COLOR_ACTIVE, BUTTON_COLOR_ACTIVE);
+
+                if !is_first && !is_last {
+                    c.rectangle(bx, bot, btn_width, top - bot);
+                } else {
+                    let hl = if is_first { g_left } else { bx };
+                    let hr = if is_last { g_right } else { bx + btn_width };
+                    c.new_sub_path();
+                    if is_last {
+                        c.arc(hr - radius, bot, radius, (-90.0f64).to_radians(), (0.0f64).to_radians());
+                        c.arc(hr - radius, top, radius, (0.0f64).to_radians(), (90.0f64).to_radians());
+                    } else {
+                        c.move_to(hr, bot);
+                        c.line_to(hr, top);
+                    }
+                    if is_first {
+                        c.arc(hl + radius, top, radius, (90.0f64).to_radians(), (180.0f64).to_radians());
+                        c.arc(hl + radius, bot, radius, (180.0f64).to_radians(), (270.0f64).to_radians());
+                    } else {
+                        c.line_to(hl, top);
+                        c.line_to(hl, bot);
+                    }
+                    c.close_path();
+                }
+                let _ = c.fill();
+            }
+
+            let (_, button) = &mut layer.buttons[idx];
+            c.set_source_rgb(1.0, 1.0, 1.0);
+            button.render_with_sf(&c, height, bx, btn_width.ceil() as u64, 0.0, config.sf_symbols_face.as_ref());
+            button.changed = false;
+
+            hit_regions.push(ExpandedHitRegion {
+                x_start: bx,
+                x_end: bx + btn_width,
+                hit: ExpandedHit::Button(idx),
+            });
+
+            if bi < group_count - 1 {
+                let this_active = active_flags[bi];
+                let next_active = active_flags[bi + 1];
+                if !this_active && !next_active {
+                    let sep_x = bx + btn_width;
+                    c.set_source_rgb(0.1, 0.1, 0.1);
+                    c.rectangle(sep_x - 0.5, bot + 4.0, 1.0, (top - bot) - 8.0);
+                    let _ = c.fill();
+                }
+            }
+        }
+
+        current_x += group_width;
+        if gi < groups.len() - 1 {
+            current_x += group_gap;
+        }
+    }
+
+    hit_regions
 }
 
 fn main() {
@@ -987,6 +1345,7 @@ fn real_main(drm: &mut DrmBackend) {
     let virtual_esc = has_virtual_esc(width);
     let mut control_strip = ControlStrip::new(&cfg.control_strip_keys, width);
     let mut expanded_layer = FunctionLayer::with_config(cfg.expanded_strip_keys.clone());
+    let mut expanded_hit_regions: Vec<ExpandedHitRegion> = Vec::new();
 
     let app_zone_offset = if virtual_esc { ESC_WIDTH_PX + ESC_GAP_PX } else { 0.0 };
     let app_zone_width = control_strip.x_offset - app_zone_offset;
@@ -995,6 +1354,14 @@ fn real_main(drm: &mut DrmBackend) {
     let mut esc_active = false;
     let mut mode = TouchBarMode::Normal;
     let mut active_app_class = String::new();
+    let mut overlay_slider: Option<Slider> = None;
+    let mut slider_dismiss_at: Option<std::time::Instant> = None;
+    let mut close_active = false;
+    let mut active_slider_trigger: Option<usize> = None;
+
+    // Before dropping privileges, make PipeWire socket accessible for volume control.
+    // /run/user/<uid>/ is 700 and ProtectHome=true hides it, so bind-mount the socket.
+    setup_pipewire_access();
 
     let groups = ["input", "video"];
     PrivDrop::default()
@@ -1037,6 +1404,15 @@ fn real_main(drm: &mut DrmBackend) {
             .unwrap();
     }
 
+    // SIGUSR1 handler for Touch Bar screenshots
+    let mut screenshot_mask = SigSet::empty();
+    screenshot_mask.add(Signal::SIGUSR1);
+    screenshot_mask.thread_block().unwrap();
+    let signal_fd = SignalFd::with_flags(&screenshot_mask, SfdFlags::SFD_NONBLOCK).unwrap();
+    epoll
+        .add(&signal_fd, EpollEvent::new(EpollFlags::EPOLLIN, 5))
+        .unwrap();
+
     uinput.set_evbit(EventKind::Key).unwrap();
     for k in Key::iter() {
         uinput.set_keybit(k).unwrap();
@@ -1074,7 +1450,12 @@ fn real_main(drm: &mut DrmBackend) {
             active_layer = 0;
             control_strip = ControlStrip::new(&cfg.control_strip_keys, width);
             expanded_layer = FunctionLayer::with_config(cfg.expanded_strip_keys.clone());
+            expanded_hit_regions.clear();
             animations = AnimationManager::new(cfg.enable_animations, cfg.animation_duration_ms);
+            mode = TouchBarMode::Normal;
+            overlay_slider = None;
+            slider_dismiss_at = None;
+            active_slider_trigger = None;
             needs_complete_redraw = true;
         }
 
@@ -1118,6 +1499,10 @@ fn real_main(drm: &mut DrmBackend) {
             }
         }
 
+        if mode == TouchBarMode::SliderOverlay && !touches.is_empty() {
+            next_timeout_ms = min(next_timeout_ms, 16);
+        }
+
         let current_ts = if layers[active_layer].faster_refresh {
             Local::now().second()
         } else {
@@ -1135,9 +1520,64 @@ fn real_main(drm: &mut DrmBackend) {
             }
         }
 
-        for (_, slider) in &mut control_strip.sliders {
-            slider.refresh();
+        control_strip.refresh_dynamic_icons();
+
+        // Refresh dynamic icons in expanded layer (mute + play/pause)
+        if mode == TouchBarMode::ExpandedStrip {
+            let muted = crate::slider::is_muted();
+            let playing = mpris.current.as_ref().map_or(false, |np| np.playing);
+            for (_, button) in expanded_layer.buttons.iter_mut() {
+                if button.action.contains(&Key::Mute) {
+                    let icon_name = if muted { "volume_off" } else { "volume_up" };
+                    if let Some(ch) = config::sf_symbol_char(icon_name) {
+                        let needs = match &button.image {
+                            ButtonImage::SfSymbol(c) => *c != ch,
+                            _ => true,
+                        };
+                        if needs {
+                            button.image = ButtonImage::SfSymbol(ch);
+                            button.changed = true;
+                        }
+                    }
+                }
+                if button.action.contains(&Key::PlayPause) {
+                    let icon_name = if playing { "pause" } else { "play" };
+                    if let Some(ch) = config::sf_symbol_char(icon_name) {
+                        let needs = match &button.image {
+                            ButtonImage::SfSymbol(c) => *c != ch,
+                            _ => true,
+                        };
+                        if needs {
+                            button.image = ButtonImage::SfSymbol(ch);
+                            button.changed = true;
+                        }
+                    }
+                }
+            }
         }
+
+        if let Some(ref mut sl) = overlay_slider {
+            sl.refresh();
+        }
+
+        // Auto-dismiss slider overlay after timeout
+        if mode == TouchBarMode::SliderOverlay && touches.is_empty() {
+            if let Some(dismiss_at) = slider_dismiss_at {
+                if std::time::Instant::now() >= dismiss_at {
+                    mode = TouchBarMode::Normal;
+                    overlay_slider = None;
+                    slider_dismiss_at = None;
+                    active_slider_trigger = None;
+                    needs_complete_redraw = true;
+                } else {
+                    let remaining = dismiss_at.duration_since(std::time::Instant::now());
+                    next_timeout_ms = min(next_timeout_ms, remaining.as_millis() as i32 + 1);
+                }
+            }
+        }
+
+        // When Fn is held (active_layer==1), override to full-bar F-key mode
+        let fn_held = active_layer == 1;
 
         if needs_complete_redraw || layers[active_layer].buttons.iter().any(|b| b.1.changed)
             || control_strip.buttons.iter().any(|b| b.changed)
@@ -1148,60 +1588,94 @@ fn real_main(drm: &mut DrmBackend) {
                 (0.0, 0.0)
             };
 
-            // Determine which now-playing info to show (if any)
-            let now_playing = if !active_app_class.is_empty()
-                && cfg.app_configs.contains_key(&active_app_class) {
-                None
-            } else {
-                mpris.current.as_ref()
-            };
-
-            match mode {
-                TouchBarMode::Normal => {
-                    if virtual_esc {
-                        let _ = draw_esc_key(&cfg, &surface, height as i32, esc_active);
-                    }
-
-                    // Draw app zone (uses app-specific layer if available)
-                    let _app_clips = if !active_app_class.is_empty() {
-                        if let Some(app_keys) = cfg.app_configs.get(&active_app_class) {
-                            let mut app_layer = FunctionLayer::with_config(app_keys.clone());
-                            app_layer.draw(
-                                &cfg, width as i32, height as i32, &surface, shift,
-                                true, app_zone_width, app_zone_offset, None,
-                            )
-                        } else {
-                            layers[active_layer].draw(
-                                &cfg, width as i32, height as i32, &surface, shift,
-                                needs_complete_redraw, app_zone_width, app_zone_offset, now_playing,
-                            )
-                        }
-                    } else {
-                        layers[active_layer].draw(
-                            &cfg, width as i32, height as i32, &surface, shift,
-                            needs_complete_redraw, app_zone_width, app_zone_offset, now_playing,
-                        )
-                    };
-
-                    // Draw control strip
-                    control_strip.draw(&cfg, height as i32, &surface, needs_complete_redraw);
+            if fn_held {
+                // Fn pressed: full-bar layout with Esc + F-keys spanning entire width
+                if virtual_esc {
+                    let _ = draw_esc_key(&cfg, &surface, height as i32, esc_active);
                 }
-                TouchBarMode::ExpandedStrip => {
-                    if virtual_esc {
-                        draw_esc_key(&cfg, &surface, height as i32, esc_active);
+                let fn_zone_width = width as f64 - app_zone_offset;
+                layers[active_layer].draw(
+                    &cfg, width as i32, height as i32, &surface, shift,
+                    needs_complete_redraw, fn_zone_width, app_zone_offset, None,
+                );
+            } else {
+                match mode {
+                    TouchBarMode::Normal => {
+                        if virtual_esc {
+                            let _ = draw_esc_key(&cfg, &surface, height as i32, esc_active);
+                        }
+
+                        // Default: blank black center
+                        if let Ok(c) = Context::new(&surface) {
+                            c.translate(height as f64, 0.0);
+                            c.rotate((90.0f64).to_radians());
+                            c.set_source_rgb(0.0, 0.0, 0.0);
+                            c.rectangle(app_zone_offset, 0.0, app_zone_width, height as f64);
+                            let _ = c.fill();
+                        }
+
+                        control_strip.draw(&cfg, height as i32, &surface, needs_complete_redraw);
                     }
-                    expanded_layer.draw(
-                        &cfg, width as i32, height as i32, &surface, shift,
-                        needs_complete_redraw,
-                        width as f64 - app_zone_offset, app_zone_offset, None,
-                    );
+                    TouchBarMode::SliderOverlay => {
+                        // Esc + close (x) button on the left
+                        if virtual_esc {
+                            let _ = draw_esc_key(&cfg, &surface, height as i32, esc_active);
+                        }
+                        let close_x = ESC_WIDTH_PX + ESC_GAP_PX;
+                        draw_close_button(&cfg, &surface, height as i32, close_x, close_active);
+                        let content_offset = close_x + CLOSE_BUTTON_WIDTH + CLOSE_GAP_PX;
+                        let content_width = control_strip.x_offset - content_offset;
+
+                        if let Some(ref sl) = overlay_slider {
+                            if let Ok(c) = Context::new(&surface) {
+                                c.translate(height as f64, 0.0);
+                                c.rotate((90.0f64).to_radians());
+                                sl.draw_overlay(&c, content_offset, content_width, height as i32, cfg.sf_symbols_face.as_ref());
+                            }
+                        }
+
+                        control_strip.draw(&cfg, height as i32, &surface, needs_complete_redraw);
+                    }
+                    TouchBarMode::ExpandedStrip => {
+                        if virtual_esc {
+                            let _ = draw_esc_key(&cfg, &surface, height as i32, esc_active);
+                        }
+                        let exp_offset = if virtual_esc { ESC_WIDTH_PX + ESC_GAP_PX } else { 0.0 };
+
+                        expanded_hit_regions = draw_grouped_expanded(
+                            &cfg, &mut expanded_layer, &surface,
+                            width as i32, height as i32,
+                            exp_offset, close_active, needs_complete_redraw,
+                        );
+                    }
                 }
             }
 
-            let data = surface.data().unwrap();
-            drm.map().unwrap().as_mut()[..data.len()].copy_from_slice(&data);
-            drm.dirty(&[ClipRect::new(0, 0, height, width)]).unwrap();
+            if let Ok(data) = surface.data() {
+                if let Ok(mut map) = drm.map() {
+                    map.as_mut()[..data.len()].copy_from_slice(&data);
+                } else {
+                    eprintln!("Warning: DRM map failed (memory pressure), skipping frame");
+                }
+                drop(data);
+                let _ = drm.dirty(&[ClipRect::new(0, 0, height, width)]);
+            } else {
+                eprintln!("Warning: surface data failed (memory pressure), skipping frame");
+            }
             needs_complete_redraw = false;
+        }
+
+        // Check for SIGUSR1 screenshot request
+        // Uses /run/ because systemd PrivateTmp=true hides /tmp
+        if let Ok(Some(_sig)) = signal_fd.read_signal() {
+            let screenshot_path = "/dev/shm/touchbar-screenshot.png";
+            match File::create(screenshot_path) {
+                Ok(mut png_file) => {
+                    surface.write_to_png(&mut png_file).unwrap();
+                    println!("Screenshot saved to {screenshot_path}");
+                }
+                Err(e) => println!("Screenshot failed: {e}"),
+            }
         }
 
         match epoll.wait(
@@ -1235,6 +1709,13 @@ fn real_main(drm: &mut DrmBackend) {
                             active_layer = new_layer;
                             needs_complete_redraw = true;
                             animations.start(AnimationKind::LayerTransition);
+                            if new_layer == 1 {
+                                mode = TouchBarMode::Normal;
+                                overlay_slider = None;
+                                slider_dismiss_at = None;
+                                active_slider_trigger = None;
+                                control_strip.mark_all_changed();
+                            }
                         }
                     }
                 }
@@ -1247,7 +1728,7 @@ fn real_main(drm: &mut DrmBackend) {
                             let x = dn.x_transformed(width as u32);
                             let y = dn.y_transformed(height as u32);
 
-                            // Check Esc key hit
+                            // Check Esc key (always present on left)
                             if virtual_esc && x < ESC_WIDTH_PX
                                 && y > 0.1 * height as f64 && y < 0.9 * height as f64
                             {
@@ -1255,21 +1736,32 @@ fn real_main(drm: &mut DrmBackend) {
                                 esc_active = true;
                                 toggle_keys(&mut uinput, &vec![Key::Esc], 1);
                                 needs_complete_redraw = true;
-                                if mode == TouchBarMode::ExpandedStrip {
-                                    mode = TouchBarMode::Normal;
-                                    control_strip.mark_all_changed();
-                                    animations.start(AnimationKind::StripCollapse);
-                                }
                                 continue;
                             }
 
+                            // Check close (x) button (in slider mode, next to esc)
+                            if !fn_held && mode == TouchBarMode::SliderOverlay {
+                                let close_x = ESC_WIDTH_PX + ESC_GAP_PX;
+                                let close_end = close_x + CLOSE_BUTTON_WIDTH;
+                                if x >= close_x && x < close_end
+                                    && y > 0.1 * height as f64 && y < 0.9 * height as f64
+                                {
+                                    close_active = true;
+                                    needs_complete_redraw = true;
+                                    touches.insert(dn.seat_slot(), TouchTarget::Close);
+                                    continue;
+                                }
+                            }
+
                             match mode {
-                                TouchBarMode::Normal => {
+                                TouchBarMode::Normal | TouchBarMode::SliderOverlay => {
                                     // Check control strip hit
                                     if let Some(hit) = control_strip.hit(height, x, y) {
                                         match hit {
                                             StripHit::Chevron => {
                                                 mode = TouchBarMode::ExpandedStrip;
+                                                overlay_slider = None;
+                                                active_slider_trigger = None;
                                                 needs_complete_redraw = true;
                                                 animations.start(AnimationKind::StripExpand);
                                                 touches.insert(dn.seat_slot(), TouchTarget::Strip(hit));
@@ -1279,32 +1771,75 @@ fn real_main(drm: &mut DrmBackend) {
                                                 touches.insert(dn.seat_slot(), TouchTarget::Strip(hit));
                                                 needs_complete_redraw = true;
                                             }
-                                            StripHit::Slider(idx, frac) => {
-                                                if let Some((_, slider)) = control_strip.sliders.iter_mut().find(|(si, _)| *si == idx) {
-                                                    slider.set_value(frac);
-                                                    control_strip.buttons[idx].changed = true;
-                                                    needs_complete_redraw = true;
+                                            StripHit::SliderTrigger(idx) => {
+                                                if mode == TouchBarMode::SliderOverlay && active_slider_trigger == Some(idx) {
+                                                    mode = TouchBarMode::Normal;
+                                                    overlay_slider = None;
+                                                    slider_dismiss_at = None;
+                                                    active_slider_trigger = None;
+                                                    control_strip.mark_all_changed();
+                                                } else if let Some(kind) = control_strip.get_slider_kind(idx) {
+                                                    overlay_slider = Some(Slider::new(kind));
+                                                    mode = TouchBarMode::SliderOverlay;
+                                                    slider_dismiss_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(4));
+                                                    active_slider_trigger = Some(idx);
                                                 }
+                                                needs_complete_redraw = true;
                                                 touches.insert(dn.seat_slot(), TouchTarget::Strip(hit));
                                             }
                                         }
                                         continue;
                                     }
 
-                                    // Check app zone hit
-                                    if let Some(btn) = layers[active_layer].hit(
-                                        app_zone_width, app_zone_offset, height, x, y, None,
-                                    ) {
-                                        touches.insert(dn.seat_slot(), TouchTarget::AppZone(active_layer, btn));
-                                        layers[active_layer].buttons[btn].1.set_active(&mut uinput, true);
+                                    // Check slider overlay drag
+                                    if mode == TouchBarMode::SliderOverlay {
+                                        let slider_offset = ESC_WIDTH_PX + ESC_GAP_PX + CLOSE_BUTTON_WIDTH + CLOSE_GAP_PX;
+                                        let slider_width = control_strip.x_offset - slider_offset;
+                                        if x >= slider_offset && x <= slider_offset + slider_width {
+                                            if let Some(ref mut sl) = overlay_slider {
+                                                let frac = Slider::overlay_fraction(x, slider_offset, slider_width);
+                                                sl.set_value(frac);
+                                                slider_dismiss_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(4));
+                                                needs_complete_redraw = true;
+                                                touches.insert(dn.seat_slot(), TouchTarget::SliderDrag);
+                                            }
+                                            continue;
+                                        }
+                                    }
+
+                                    // Check app zone hit (only when Fn layer active)
+                                    if active_layer == 1 {
+                                        if let Some(btn) = layers[active_layer].hit(
+                                            app_zone_width, app_zone_offset, height, x, y, None,
+                                        ) {
+                                            touches.insert(dn.seat_slot(), TouchTarget::AppZone(active_layer, btn));
+                                            layers[active_layer].buttons[btn].1.set_active(&mut uinput, true);
+                                        }
                                     }
                                 }
                                 TouchBarMode::ExpandedStrip => {
-                                    if let Some(btn) = expanded_layer.hit(
-                                        width as f64 - app_zone_offset, app_zone_offset, height, x, y, None,
-                                    ) {
-                                        touches.insert(dn.seat_slot(), TouchTarget::ExpandedStrip(btn));
-                                        expanded_layer.buttons[btn].1.set_active(&mut uinput, true);
+                                    if y > 0.1 * height as f64 && y < 0.9 * height as f64 {
+                                        let mut hit_found = false;
+                                        for region in &expanded_hit_regions {
+                                            if x >= region.x_start && x < region.x_end {
+                                                match region.hit {
+                                                    ExpandedHit::Close => {
+                                                        close_active = true;
+                                                        needs_complete_redraw = true;
+                                                        touches.insert(dn.seat_slot(), TouchTarget::Close);
+                                                    }
+                                                    ExpandedHit::Button(idx) => {
+                                                        touches.insert(dn.seat_slot(), TouchTarget::ExpandedStrip(idx));
+                                                        expanded_layer.buttons[idx].1.set_active(&mut uinput, true);
+                                                    }
+                                                }
+                                                hit_found = true;
+                                                break;
+                                            }
+                                        }
+                                        if hit_found {
+                                            needs_complete_redraw = true;
+                                        }
                                     }
                                 }
                             }
@@ -1317,15 +1852,14 @@ fn real_main(drm: &mut DrmBackend) {
                             let y = mtn.y_transformed(height as u32);
 
                             match touches.get(&mtn.seat_slot()).copied() {
-                                Some(TouchTarget::Strip(StripHit::Slider(idx, _))) => {
-                                    if let Some(hit) = control_strip.hit(height, x, y) {
-                                        if let StripHit::Slider(_, new_frac) = hit {
-                                            if let Some((_, slider)) = control_strip.sliders.iter_mut().find(|(si, _)| *si == idx) {
-                                                slider.set_value(new_frac);
-                                                control_strip.buttons[idx].changed = true;
-                                                needs_complete_redraw = true;
-                                            }
-                                        }
+                                Some(TouchTarget::SliderDrag) => {
+                                    if let Some(ref mut sl) = overlay_slider {
+                                        let slider_offset = ESC_WIDTH_PX + ESC_GAP_PX + CLOSE_BUTTON_WIDTH + CLOSE_GAP_PX;
+                                        let slider_width = control_strip.x_offset - slider_offset;
+                                        let frac = Slider::overlay_fraction(x, slider_offset, slider_width);
+                                        sl.set_value(frac);
+                                        slider_dismiss_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(4));
+                                        needs_complete_redraw = true;
                                     }
                                 }
                                 Some(TouchTarget::AppZone(layer, btn)) => {
@@ -1335,9 +1869,11 @@ fn real_main(drm: &mut DrmBackend) {
                                     layers[layer].buttons[btn].1.set_active(&mut uinput, hit);
                                 }
                                 Some(TouchTarget::ExpandedStrip(btn)) => {
-                                    let hit = expanded_layer
-                                        .hit(width as f64 - app_zone_offset, app_zone_offset, height, x, y, Some(btn))
-                                        .is_some();
+                                    let hit = expanded_hit_regions.iter().any(|r| {
+                                        matches!(r.hit, ExpandedHit::Button(idx) if idx == btn)
+                                            && x >= r.x_start && x < r.x_end
+                                            && y > 0.1 * height as f64 && y < 0.9 * height as f64
+                                    });
                                     expanded_layer.buttons[btn].1.set_active(&mut uinput, hit);
                                 }
                                 _ => {}
@@ -1353,15 +1889,43 @@ fn real_main(drm: &mut DrmBackend) {
                                     toggle_keys(&mut uinput, &vec![Key::Esc], 0);
                                     needs_complete_redraw = true;
                                 }
+                                Some(TouchTarget::Close) => {
+                                    close_active = false;
+                                    mode = TouchBarMode::Normal;
+                                    overlay_slider = None;
+                                    slider_dismiss_at = None;
+                                    active_slider_trigger = None;
+                                    control_strip.mark_all_changed();
+                                    needs_complete_redraw = true;
+                                }
                                 Some(TouchTarget::AppZone(layer, btn)) => {
                                     layers[layer].buttons[btn].1.set_active(&mut uinput, false);
                                 }
                                 Some(TouchTarget::Strip(StripHit::Button(idx))) => {
                                     control_strip.set_button_active(idx, false, &mut uinput);
+                                    std::thread::sleep(std::time::Duration::from_millis(50));
+                                    crate::slider::force_audio_refresh();
+                                    control_strip.refresh_dynamic_icons();
                                     needs_complete_redraw = true;
                                 }
                                 Some(TouchTarget::ExpandedStrip(btn)) => {
                                     expanded_layer.buttons[btn].1.set_active(&mut uinput, false);
+                                    if expanded_layer.buttons[btn].1.action.contains(&Key::Mute)
+                                        || expanded_layer.buttons[btn].1.action.contains(&Key::VolumeUp)
+                                        || expanded_layer.buttons[btn].1.action.contains(&Key::VolumeDown)
+                                    {
+                                        std::thread::sleep(std::time::Duration::from_millis(50));
+                                        crate::slider::force_audio_refresh();
+                                    }
+                                    needs_complete_redraw = true;
+                                }
+                                Some(TouchTarget::SliderDrag) => {
+                                    if let Some(ref mut sl) = overlay_slider {
+                                        sl.end_drag();
+                                    }
+                                    crate::slider::force_audio_refresh();
+                                    control_strip.refresh_dynamic_icons();
+                                    needs_complete_redraw = true;
                                 }
                                 _ => {}
                             }
