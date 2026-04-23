@@ -25,6 +25,7 @@ pub struct Config {
     pub active_brightness: u32,
     pub control_strip_keys: Vec<ButtonConfig>,
     pub expanded_strip_keys: Vec<ButtonConfig>,
+    #[allow(dead_code)]
     pub app_configs: HashMap<String, Vec<ButtonConfig>>,
     pub enable_animations: bool,
     pub animation_duration_ms: u32,

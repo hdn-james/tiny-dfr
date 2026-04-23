@@ -294,15 +294,6 @@ impl Button {
             group: None,
         }
     }
-    fn new_spacer_with_action(action: Vec<Key>) -> Button {
-        Button {
-            action,
-            active: false,
-            changed: false,
-            image: ButtonImage::Spacer,
-            group: None,
-        }
-    }
     pub fn new_text(text: String, action: Vec<Key>) -> Button {
         Button {
             action,
@@ -401,12 +392,9 @@ impl Button {
             ButtonImage::Time(items, _) =>
                 items.iter().any(|item| {
                     use chrono::format::{Item, Numeric};
-                    match item {
-                        Item::Numeric(Numeric::Second, _) |
+                    matches!(item, Item::Numeric(Numeric::Second, _) |
                         Item::Numeric(Numeric::Nanosecond, _) |
-                        Item::Numeric(Numeric::Timestamp, _) => true,
-                        _ => false,
-                    }
+                        Item::Numeric(Numeric::Timestamp, _))
                 }),
             _ => false,
         }
@@ -612,6 +600,7 @@ impl FunctionLayer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw(
         &mut self,
         config: &Config,
@@ -739,6 +728,7 @@ impl FunctionLayer {
         modified_regions
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_now_playing(
         &self,
         c: &Context,
@@ -1030,7 +1020,7 @@ where
         .unwrap();
 }
 
-fn toggle_keys<F>(uinput: &mut UInputHandle<F>, codes: &Vec<Key>, value: i32)
+fn toggle_keys<F>(uinput: &mut UInputHandle<F>, codes: &[Key], value: i32)
 where
     F: AsRawFd,
 {
@@ -1104,6 +1094,7 @@ struct ExpandedHitRegion {
     hit: ExpandedHit,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_grouped_expanded(
     config: &Config,
     layer: &mut FunctionLayer,
@@ -1113,10 +1104,12 @@ fn draw_grouped_expanded(
     x_offset: f64,
     close_active: bool,
     complete_redraw: bool,
-) -> Vec<ExpandedHitRegion> {
+    hit_regions: &mut Vec<ExpandedHitRegion>,
+) {
+    hit_regions.clear();
     let c = match Context::new(surface) {
         Ok(c) => c,
-        Err(_) => return Vec::new(),
+        Err(_) => return,
     };
     c.translate(height as f64, 0.0);
     c.rotate((90.0f64).to_radians());
@@ -1153,7 +1146,6 @@ fn draw_grouped_expanded(
     let available = zone_width - close_btn_width - total_gap_space;
     let btn_width = available / total_buttons as f64;
 
-    let mut hit_regions: Vec<ExpandedHitRegion> = Vec::new();
     let mut current_x = x_offset;
 
     // Close button
@@ -1229,13 +1221,15 @@ fn draw_grouped_expanded(
         let g_left = current_x + 2.0;
         let g_right = current_x + group_width - 2.0;
 
-        // Collect active state before mutable borrows
-        let active_flags: Vec<bool> = btn_indices.iter().map(|&idx| layer.buttons[idx].1.active).collect();
+        let mut active_buf = [false; 16];
+        for (bi, &idx) in btn_indices.iter().enumerate() {
+            active_buf[bi] = layer.buttons[idx].1.active;
+        }
 
         for (bi, &idx) in btn_indices.iter().enumerate() {
             let bx = current_x + bi as f64 * btn_width;
 
-            if active_flags[bi] && complete_redraw {
+            if active_buf[bi] && complete_redraw {
                 let is_first = bi == 0;
                 let is_last = bi == group_count - 1;
                 c.set_source_rgb(BUTTON_COLOR_ACTIVE, BUTTON_COLOR_ACTIVE, BUTTON_COLOR_ACTIVE);
@@ -1277,8 +1271,8 @@ fn draw_grouped_expanded(
             });
 
             if bi < group_count - 1 {
-                let this_active = active_flags[bi];
-                let next_active = active_flags[bi + 1];
+                let this_active = active_buf[bi];
+                let next_active = active_buf[bi + 1];
                 if !this_active && !next_active {
                     let sep_x = bx + btn_width;
                     c.set_source_rgb(0.1, 0.1, 0.1);
@@ -1293,8 +1287,6 @@ fn draw_grouped_expanded(
             current_x += group_gap;
         }
     }
-
-    hit_regions
 }
 
 fn main() {
@@ -1525,7 +1517,7 @@ fn real_main(drm: &mut DrmBackend) {
         // Refresh dynamic icons in expanded layer (mute + play/pause)
         if mode == TouchBarMode::ExpandedStrip {
             let muted = crate::slider::is_muted();
-            let playing = mpris.current.as_ref().map_or(false, |np| np.playing);
+            let playing = mpris.current.as_ref().is_some_and(|np| np.playing);
             for (_, button) in expanded_layer.buttons.iter_mut() {
                 if button.action.contains(&Key::Mute) {
                     let icon_name = if muted { "volume_off" } else { "volume_up" };
@@ -1642,10 +1634,11 @@ fn real_main(drm: &mut DrmBackend) {
                         }
                         let exp_offset = if virtual_esc { ESC_WIDTH_PX + ESC_GAP_PX } else { 0.0 };
 
-                        expanded_hit_regions = draw_grouped_expanded(
+                        draw_grouped_expanded(
                             &cfg, &mut expanded_layer, &surface,
                             width as i32, height as i32,
                             exp_offset, close_active, needs_complete_redraw,
+                            &mut expanded_hit_regions,
                         );
                     }
                 }
@@ -1734,7 +1727,7 @@ fn real_main(drm: &mut DrmBackend) {
                             {
                                 touches.insert(dn.seat_slot(), TouchTarget::Esc);
                                 esc_active = true;
-                                toggle_keys(&mut uinput, &vec![Key::Esc], 1);
+                                toggle_keys(&mut uinput, &[Key::Esc], 1);
                                 needs_complete_redraw = true;
                                 continue;
                             }
@@ -1886,7 +1879,7 @@ fn real_main(drm: &mut DrmBackend) {
                             match touches.remove(&up.seat_slot()) {
                                 Some(TouchTarget::Esc) => {
                                     esc_active = false;
-                                    toggle_keys(&mut uinput, &vec![Key::Esc], 0);
+                                    toggle_keys(&mut uinput, &[Key::Esc], 0);
                                     needs_complete_redraw = true;
                                 }
                                 Some(TouchTarget::Close) => {

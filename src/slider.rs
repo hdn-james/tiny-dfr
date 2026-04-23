@@ -23,7 +23,7 @@ impl Slider {
     pub fn new(kind: SliderKind) -> Slider {
         let value = match &kind {
             SliderKind::Brightness => read_brightness(),
-            SliderKind::Volume => read_volume(),
+            SliderKind::Volume => current_volume(),
         };
         Slider { kind, value, dragging: false, pending_write: None, last_write: None }
     }
@@ -36,7 +36,7 @@ impl Slider {
             SliderKind::Volume => {
                 let now = Instant::now();
                 let should_write = self.last_write
-                    .map_or(true, |t| now.duration_since(t) >= VOLUME_WRITE_INTERVAL);
+                    .is_none_or(|t| now.duration_since(t) >= VOLUME_WRITE_INTERVAL);
                 if should_write {
                     write_volume_raw(self.value);
                     self.last_write = Some(now);
@@ -172,20 +172,24 @@ impl Slider {
     }
 }
 
-fn find_display_backlight_path() -> Option<String> {
-    let backlight_dir = "/sys/class/backlight";
-    if let Ok(entries) = fs::read_dir(backlight_dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if ["intel_backlight", "gmux_backlight", "apple-panel-bl", "acpi_video0"]
-                .iter()
-                .any(|s| name.contains(s))
-            {
-                return Some(entry.path().to_string_lossy().to_string());
+fn find_display_backlight_path() -> Option<&'static str> {
+    use std::sync::OnceLock;
+    static CACHED: OnceLock<Option<String>> = OnceLock::new();
+    CACHED.get_or_init(|| {
+        let backlight_dir = "/sys/class/backlight";
+        if let Ok(entries) = fs::read_dir(backlight_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if ["intel_backlight", "gmux_backlight", "apple-panel-bl", "acpi_video0"]
+                    .iter()
+                    .any(|s| name.contains(s))
+                {
+                    return Some(entry.path().to_string_lossy().to_string());
+                }
             }
         }
-    }
-    None
+        None
+    }).as_deref()
 }
 
 fn read_brightness() -> f64 {
@@ -215,16 +219,20 @@ fn write_brightness(fraction: f64) {
     }
 }
 
-fn find_pipewire_runtime() -> Option<String> {
-    if let Ok(entries) = fs::read_dir("/run/user") {
-        for entry in entries.flatten() {
-            let sock = entry.path().join("pipewire-0");
-            if sock.exists() {
-                return Some(entry.path().to_string_lossy().to_string());
+fn find_pipewire_runtime() -> Option<&'static str> {
+    use std::sync::OnceLock;
+    static CACHED: OnceLock<Option<String>> = OnceLock::new();
+    CACHED.get_or_init(|| {
+        if let Ok(entries) = fs::read_dir("/run/user") {
+            for entry in entries.flatten() {
+                let sock = entry.path().join("pipewire-0");
+                if sock.exists() {
+                    return Some(entry.path().to_string_lossy().to_string());
+                }
             }
         }
-    }
-    None
+        None
+    }).as_deref()
 }
 
 fn wpctl_cmd(args: &[&str]) -> Option<std::process::Output> {
@@ -286,25 +294,8 @@ pub fn force_audio_refresh() {
     AUDIO_CACHE.last_poll.set(None);
 }
 
-fn read_volume() -> f64 {
-    match wpctl_cmd(&["get-volume", "@DEFAULT_AUDIO_SINK@"]) {
-        Some(out) => {
-            let text = String::from_utf8_lossy(&out.stdout);
-            text.split_whitespace()
-                .nth(1)
-                .and_then(|v| v.parse::<f64>().ok())
-                .unwrap_or(0.5)
-        }
-        None => 0.5,
-    }
-}
-
 fn write_volume_raw(fraction: f64) {
     let pct = format!("{:.0}%", fraction * 100.0);
     wpctl_cmd(&["set-volume", "@DEFAULT_AUDIO_SINK@", &pct]);
 }
 
-fn write_volume(fraction: f64) {
-    write_volume_raw(fraction);
-    force_audio_refresh();
-}
